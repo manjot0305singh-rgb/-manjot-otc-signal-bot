@@ -1,5 +1,6 @@
 import os
 import logging
+import requests
 from flask import Flask
 from threading import Thread
 from telegram import Update
@@ -8,14 +9,12 @@ from telegram.ext import (
     CommandHandler,
     ContextTypes
 )
-from otcharts import Client
 
-# SETTINGS
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-OTCHARTS_KEY = os.getenv("OTCHARTS_API_KEY")
+OTCFEED_KEY = os.getenv("OTCFEED_API_KEY")
 
 PAIR = "EURUSD_otc"
-TIMEFRAME = 60
+TIMEFRAME = "1m"
 
 logging.basicConfig(level=logging.INFO)
 
@@ -23,44 +22,60 @@ app = Flask(__name__)
 
 @app.route("/")
 def home():
-    return "OTC Telegram Bot is running!"
+    return "Manjot OTC Signal Bot is running!"
 
 def get_market_data():
-    if not OTCHARTS_KEY:
-        raise ValueError("OTCHARTS_API_KEY is missing")
+    if not OTCFEED_KEY:
+        raise ValueError("OTCFEED_API_KEY is missing")
 
-    otc = Client()
-
-    bars = otc.candles(
-        "quotex",
-        PAIR,
-        tf=TIMEFRAME,
-        limit=300
+    response = requests.get(
+        "https://otcfeed.com/v1/candles",
+        params={
+            "symbol": PAIR,
+            "tf": TIMEFRAME,
+            "limit": 300
+        },
+        headers={
+            "Authorization": f"Bearer {OTCFEED_KEY}"
+        },
+        timeout=20
     )
 
-    return bars
+    data = response.json()
+
+    if response.status_code != 200 or not data.get("ok"):
+        raise ValueError(data.get("error", "OTCFeed API error"))
+
+    candles = data.get("candles", [])
+
+    if not candles:
+        raise ValueError("No candles received")
+
+    return candles
 
 def calculate_indicators(bars):
-    closes = [float(bar.close) for bar in bars]
+    bars = [b for b in bars if b.get("complete", True)]
+
+    closes = [float(bar["close"]) for bar in bars]
 
     if len(closes) < 20:
-        raise ValueError("Not enough candle data")
+        raise ValueError("Not enough completed candles")
 
     # RSI 7
+    changes = [
+        closes[i] - closes[i - 1]
+        for i in range(1, len(closes))
+    ]
+
+    gains = [max(x, 0) for x in changes]
+    losses = [max(-x, 0) for x in changes]
+
     period = 7
-    gains = []
-    losses = []
-
-    for i in range(1, len(closes)):
-        change = closes[i] - closes[i - 1]
-        gains.append(max(change, 0))
-        losses.append(max(-change, 0))
-
     avg_gain = sum(gains[-period:]) / period
     avg_loss = sum(losses[-period:]) / period
 
     if avg_loss == 0:
-        rsi = 100
+        rsi = 100 if avg_gain > 0 else 50
     else:
         rs = avg_gain / avg_loss
         rsi = 100 - (100 / (1 + rs))
@@ -71,37 +86,39 @@ def calculate_indicators(bars):
     for price in closes[1:]:
         smma = (smma * 4 + price) / 5
 
-    return rsi, smma, closes[-1]
+    return rsi, smma, closes[-1], len(closes)
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "Welcome to Manjot OTC Signal Bot!\n\n"
-        "Commands:\n"
-        "/signal - Check market analysis\n"
-        "/status - Check connection\n"
-        "/help - Show commands\n\n"
-        "Signals are for analysis and demo testing only."
+        "/signal - Market analysis\n"
+        "/status - Connection status\n"
+        "/help - Commands\n\n"
+        "For research and demo testing only."
     )
 
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "Telegram bot: Running\n"
-        "OTCharts connection: Configured if API key is valid\n"
-        "Market: Quotex OTC\n"
-        "Pair: " + PAIR
+        "OTCFeed key: " +
+        ("Configured" if OTCFEED_KEY else "Missing") +
+        "\nMarket: Quotex OTC\n"
+        "Pair: " + PAIR +
+        "\nData: Free API may be delayed 15 minutes."
     )
 
 async def signal(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = await update.message.reply_text(
-        "Fetching market candles. Please wait..."
+        "Fetching OTCFeed candles..."
     )
 
     try:
-        bars = await __import__("asyncio").to_thread(get_market_data)
+        import asyncio
 
-        rsi, smma, price = calculate_indicators(bars)
+        bars = await asyncio.to_thread(get_market_data)
 
-        # Basic conservative test conditions
+        rsi, smma, price, count = calculate_indicators(bars)
+
         if rsi < 30 and price > smma:
             result = "CALL candidate"
         elif rsi > 70 and price < smma:
@@ -109,44 +126,49 @@ async def signal(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             result = "NO TRADE"
 
+        payout = "Unavailable"
+
         text = (
             "QUOTEX OTC ANALYSIS\n\n"
             f"Pair: {PAIR}\n"
-            f"Timeframe: 1 minute\n"
-            f"Candles received: {len(bars)}\n"
+            "Timeframe: 1 minute\n"
+            f"Completed candles: {count}\n"
             f"Latest price: {price}\n"
             f"RSI 7: {rsi:.2f}\n"
             f"SMMA 5: {smma:.5f}\n\n"
             f"Result: {result}\n\n"
-            "This is an experimental indicator check, "
-            "not a verified trading signal."
+            "WARNING: Free API data is delayed by 15 minutes.\n"
+            "This is not a live trading signal."
         )
 
         await message.edit_text(text)
 
     except Exception as e:
-        logging.exception("Market data error")
+        logging.exception("OTCFeed error")
         await message.edit_text(
-            "Market data error:\n" + str(e)
+            "OTCFeed error:\n" + str(e)
         )
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "/start - Start bot\n"
         "/signal - Analyze candles\n"
-        "/status - Check bot status\n"
+        "/status - Check connection\n"
         "/help - Help"
     )
 
 def run_flask():
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
+    app.run(
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", 10000))
+    )
 
 def main():
     if not TELEGRAM_TOKEN:
         raise ValueError("TELEGRAM_BOT_TOKEN is missing")
 
-    if not OTCHARTS_KEY:
-        raise ValueError("OTCHARTS_API_KEY is missing")
+    if not OTCFEED_KEY:
+        raise ValueError("OTCFEED_API_KEY is missing")
 
     Thread(target=run_flask, daemon=True).start()
 
@@ -157,7 +179,7 @@ def main():
     application.add_handler(CommandHandler("signal", signal))
     application.add_handler(CommandHandler("help", help_command))
 
-    logging.info("Telegram bot starting...")
+    logging.info("Manjot OTC bot starting...")
     application.run_polling()
 
 if __name__ == "__main__":
