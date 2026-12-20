@@ -1,12 +1,13 @@
-
 import os
+import json
 import logging
 import asyncio
 import requests
 
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from flask import Flask
 from threading import Thread
-from concurrent.futures import ThreadPoolExecutor
 
 from telegram import Update
 from telegram.ext import (
@@ -23,14 +24,46 @@ BASE_URL = "https://otcfeed.com"
 TIMEFRAME = "1m"
 CANDLE_LIMIT = 300
 
-logging.basicConfig(level=logging.INFO)
+# Five predefined currency pairs
+PAIRS = [
+    "EURUSD_otc",
+    "USDEGP_otc",
+    "AUDCHF_otc",
+    "AUDCAD_otc",
+    "EURJPY_otc"
+]
 
+CACHE_FILE = "daily_scan.json"
+
+logging.basicConfig(level=logging.INFO)
 app = Flask(__name__)
 
 
 @app.route("/")
 def home():
     return "Manjot OTC Signal Bot is running!"
+
+
+def today():
+    return datetime.now(
+        ZoneInfo("Asia/Kolkata")
+    ).strftime("%Y-%m-%d")
+
+
+def load_cache():
+    if os.path.exists(CACHE_FILE):
+        try:
+            with open(CACHE_FILE, "r") as f:
+                return json.load(f)
+        except Exception:
+            pass
+
+    return {}
+
+
+def save_cache(data):
+    with open(CACHE_FILE, "w") as f:
+        json.dump(data, f)
 
 
 def api_get(endpoint, params=None):
@@ -43,7 +76,10 @@ def api_get(endpoint, params=None):
         timeout=25
     )
 
-    data = response.json()
+    try:
+        data = response.json()
+    except Exception:
+        raise ValueError("Invalid API response")
 
     if response.status_code != 200 or not data.get("ok"):
         raise ValueError(
@@ -51,28 +87,6 @@ def api_get(endpoint, params=None):
         )
 
     return data
-
-
-def get_five_pairs():
-    data = api_get("/v1/symbols")
-
-    symbols = data.get("symbols", [])
-
-    # Only Quotex OTC pairs
-    pairs = [
-        item for item in symbols
-        if item.get("symbol", "").endswith("_otc")
-        and item.get("broker", "quotex") == "quotex"
-        and item.get("bars_1m", 0) >= 100
-    ]
-
-    # Select five with the most available historical candles
-    pairs.sort(
-        key=lambda x: x.get("bars_1m", 0),
-        reverse=True
-    )
-
-    return pairs[:5]
 
 
 def calculate_indicators(candles):
@@ -86,7 +100,6 @@ def calculate_indicators(candles):
     if len(closes) < 20:
         raise ValueError("Not enough completed candles")
 
-    # RSI 7 using Wilder smoothing
     changes = [
         closes[i] - closes[i - 1]
         for i in range(1, len(closes))
@@ -102,12 +115,12 @@ def calculate_indicators(candles):
 
     for i in range(period, len(gains)):
         avg_gain = (
-            avg_gain * (period - 1) + gains[i]
-        ) / period
+            avg_gain * 6 + gains[i]
+        ) / 7
 
         avg_loss = (
-            avg_loss * (period - 1) + losses[i]
-        ) / period
+            avg_loss * 6 + losses[i]
+        ) / 7
 
     if avg_loss == 0:
         rsi = 100 if avg_gain > 0 else 50
@@ -115,7 +128,6 @@ def calculate_indicators(candles):
         rs = avg_gain / avg_loss
         rsi = 100 - (100 / (1 + rs))
 
-    # SMMA 5
     smma = sum(closes[:5]) / 5
 
     for price in closes[5:]:
@@ -124,9 +136,7 @@ def calculate_indicators(candles):
     return rsi, smma, closes[-1], len(closes)
 
 
-def analyse_pair(pair):
-    symbol = pair["symbol"]
-
+def analyse_pair(symbol):
     data = api_get(
         "/v1/candles",
         {
@@ -140,7 +150,6 @@ def analyse_pair(pair):
 
     rsi, smma, price, count = calculate_indicators(candles)
 
-    # Basic experimental conditions
     if rsi < 30 and price > smma:
         result = "CALL candidate"
 
@@ -152,7 +161,7 @@ def analyse_pair(pair):
 
     return {
         "symbol": symbol,
-        "rsi": rsi,
+        "rsi": round(rsi, 2),
         "smma": smma,
         "price": price,
         "count": count,
@@ -163,82 +172,116 @@ def analyse_pair(pair):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "Welcome to Manjot OTC Signal Bot!\n\n"
-        "/signal - Scan five OTC pairs\n"
-        "/status - Check connection\n"
+        "/signal - Daily five-pair scan\n"
+        "/status - Check bot status\n"
         "/help - Commands\n\n"
-        "Research and demo testing only."
+        "Demo research only."
     )
 
 
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    cache = load_cache()
+    scanned = cache.get(today(), {})
+
     await update.message.reply_text(
+        "MANJOT OTC BOT STATUS\n\n"
         "Telegram: Running\n"
-        "OTCFeed key: " +
+        "OTCFeed: " +
         ("Configured" if OTCFEED_KEY else "Missing") +
-        "\nMarket: Quotex OTC\n"
-        "Data: Free plan, 15-minute delay"
+        "\nPairs: 5\n"
+        f"Today's pairs attempted: {len(scanned)}/5\n"
+        "Data delay: 15 minutes"
     )
 
 
 async def signal(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    cache = load_cache()
+    date = today()
+
+    if date not in cache:
+        cache[date] = {}
+
+    daily = cache[date]
+
+    if len(daily) >= len(PAIRS):
+        output = "TODAY'S SCAN ALREADY COMPLETED\n\n"
+
+        for symbol, result in daily.items():
+            output += f"{symbol}: {result.get('result', 'ERROR')}\n"
+
+        output += "\nTry again tomorrow."
+        await update.message.reply_text(output)
+        return
+
     message = await update.message.reply_text(
-        "Scanning five Quotex OTC pairs...\nPlease wait."
+        "Starting today's five-pair scan...\n"
+        "Each pair will be requested only once."
     )
 
-    try:
-        pairs = await asyncio.to_thread(get_five_pairs)
+    for symbol in PAIRS:
+        if symbol in daily:
+            continue
 
-        if not pairs:
-            raise ValueError("No Quotex OTC pairs available")
-
-        with ThreadPoolExecutor(max_workers=5) as executor:
-            results = list(
-                executor.map(analyse_pair, pairs)
+        try:
+            result = await asyncio.to_thread(
+                analyse_pair, symbol
             )
 
-        # Display strongest indicator setups first
-        results.sort(
-            key=lambda x: (
-                x["result"] != "CALL candidate"
-                and x["result"] != "PUT candidate",
-                min(abs(x["rsi"] - 30), abs(x["rsi"] - 70))
-            )
-        )
+            daily[symbol] = {
+                "result": result["result"],
+                "details": result
+            }
 
-        output = "MANJOT OTC MARKET SCANNER\n"
-        output += "━━━━━━━━━━━━━━━━━━\n\n"
+        except Exception as e:
+            logging.exception("Error scanning %s", symbol)
 
-        for i, item in enumerate(results, 1):
+            daily[symbol] = {
+                "result": "ERROR",
+                "error": str(e)
+            }
+
+        # Save after every attempt
+        save_cache(cache)
+
+    output = "MANJOT OTC MARKET SCANNER\n"
+    output += "━━━━━━━━━━━━━━━━━━\n\n"
+
+    for symbol in PAIRS:
+        item = daily.get(symbol, {})
+
+        if item.get("result") == "ERROR":
             output += (
-                f"{i}. {item['symbol']}\n"
-                f"Price: {item['price']}\n"
-                f"RSI 7: {item['rsi']:.2f}\n"
-                f"SMMA 5: {item['smma']:.5f}\n"
-                f"Candles: {item['count']}\n"
-                f"Result: {item['result']}\n\n"
+                f"{symbol}\n"
+                f"Error: {item.get('error', 'Unknown error')}\n\n"
             )
+            continue
+
+        details = item.get("details", {})
 
         output += (
-            "━━━━━━━━━━━━━━━━━━\n"
-            "Data delayed by 15 minutes.\n"
-            "Experimental analysis only.\n"
-            "Not live trading signals."
+            f"{symbol}\n"
+            f"Price: {details.get('price')}\n"
+            f"RSI 7: {details.get('rsi')}\n"
+            f"SMMA 5: {details.get('smma', 0):.5f}\n"
+            f"Result: {details.get('result')}\n\n"
         )
 
-        await message.edit_text(output)
+    output += (
+        "━━━━━━━━━━━━━━━━━━\n"
+        "Daily scan completed.\n"
+        "Data delayed by 15 minutes.\n"
+        "Experimental analysis only.\n"
+        "Not live trading signals."
+    )
 
-    except Exception as e:
-        logging.exception("Scanner error")
-        await message.edit_text(
-            "Scanner error:\n" + str(e)
-        )
+    await message.edit_text(output)
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "/start - Start bot\n"
-        "/signal - Scan five pairs\n"
-        "/status - Connection status\n"
+        "/signal - Daily scan\n"
+        "/status - Check status\n"
         "/help - Help"
     )
 
@@ -269,7 +312,6 @@ def main():
     application.add_handler(CommandHandler("help", help_command))
 
     logging.info("Manjot OTC bot starting...")
-
     application.run_polling()
 
 
