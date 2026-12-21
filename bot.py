@@ -293,6 +293,31 @@ def handle_message(tg, message, allowed_chat_ids):
         tg.send(chat_id, HELP)
 
 
+
+# --- Render Web Service fix: bind a port so Render does not kill the bot ---
+# A Telegram polling bot receives no web traffic, but Render Web Services
+# require an open port. This tiny server answers health checks on $PORT.
+# Note: free Render web services still sleep after inactivity, so a
+# Background Worker (paid) is more reliable for an always-on bot.
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class _Health(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"OTC signal bot is running")
+    def log_message(self, *args):
+        pass
+
+def _start_health_server():
+    port = int(os.environ.get("PORT", "10000"))
+    HTTPServer(("0.0.0.0", port), _Health).serve_forever()
+
+threading.Thread(target=_start_health_server, daemon=True).start()
+# --- End Render port fix ---
+
+
 def main():
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     if not token:
@@ -303,7 +328,7 @@ def main():
         int(x) for x in os.environ.get("ALLOWED_CHAT_IDS", "").replace(" ", "").split(",") if x
     }
     tg = Telegram(token)
-    print("Telegram signal bot running. Press Ctrl+C to stop.")
+    print("Telegram signal bot running. Press Ctrl+C to stop.", flush=True)
     offset = None
     while True:
         try:
